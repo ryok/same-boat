@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>Same Boat · still</title>
+<!-- 記録動画の 1 枚を確かめる: ?t=12&w=1080&h=1080 -->
+<body style="margin:0;background:#000"><canvas id="c" style="width:100%"></canvas>
+<script type="module">
+import { createWork } from './record.js';
+const q = new URLSearchParams(location.search);
+const work = await createWork(document.getElementById('c'));
+work.resize(+(q.get('w') || 1080), +(q.get('h') || 1080));
+work.render(+(q.get('t') || 0));
+window.__ok = true;
+</script>

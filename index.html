@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Same Boat</title>
+<!--
+  Same Boat — このページが持っているのはプロンプト・seed・既知の指紋（と色の基底）の文字列だけ。
+  絵は見る人の GPU が diffusers.js（WebGPU）で描き、完成した絵の SHA-256 を「この機械の筆跡」として既知の 4 つと並べる。
+  同じ機械・同じ計算経路なら 1 ビットも違わず再現し、経路が違うと輪郭だけがわずかにずれる（README の計測）。
+-->
+<style>
+  :root { --bg: #08080a; --fg: #d8d8dc; --dim: #6c6c74; --hi: #fff; --mark: #ffcf6b; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.6 ui-monospace, "SF Mono", Menlo, monospace; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 13px; font-weight: normal; letter-spacing: .2em; color: var(--dim); margin: 0 0 16px; }
+  canvas { display: block; width: 100%; aspect-ratio: 1; background: #000; }
+  .score { margin: 16px 0; }
+  .score q { color: var(--hi); }
+  .score q::before, .score q::after { content: '"'; }
+  button { font: inherit; color: var(--bg); background: var(--fg); border: 0; padding: 8px 18px; cursor: pointer; }
+  button:disabled { background: var(--dim); cursor: default; }
+  #status { color: var(--dim); margin: 10px 0 0; min-height: 1.6em; }
+  #result { display: none; margin-top: 28px; }
+  #mine { color: var(--hi); word-break: break-all; font-size: 15px; letter-spacing: .05em; }
+  ul { list-style: none; padding: 0; margin: 14px 0 0; }
+  li { color: var(--dim); padding: 2px 0; display: flex; gap: 12px; }
+  li .h { flex: none; }
+  li.match { color: var(--mark); }
+  #verdict { color: var(--hi); margin-top: 14px; }
+  .note { color: var(--dim); margin-top: 28px; font-size: 12px; }
+</style>
+<main>
+  <h1>SAME BOAT</h1>
+  <canvas id="c" width="1024" height="1024"></canvas>
+  <div class="score">
+    <div><q id="prompt"></q></div>
+    <div>seed <span id="seed"></span> · 1024×1024 · 4 steps</div>
+  </div>
+  <button id="run">Paint on this machine</button>
+  <div id="status">What you see is the seed's noise. The picture has not been painted yet.</div>
+  <section id="result">
+    <div>The fingerprint of this machine's painting (SHA-256 of its pixels):</div>
+    <div id="mine"></div>
+    <ul id="known"></ul>
+    <div id="verdict"></div>
+  </section>
+  <p class="note">
+    This page holds only text: a prompt, a seed, four fingerprints and a small color table. Your GPU paints the picture in this tab with
+    <a href="https://huggingface.co/blog/diffusersjs" style="color:inherit">diffusers.js</a> and Bonsai Image (Apache 2.0).
+    The first run downloads about 4 GB of weights, then the browser keeps them. Needs WebGPU (Chrome or Edge on a desktop).
+    Nothing leaves your machine.
+  </p>
+</main>
+<script type="module">
+import { DiffusionPipeline, Generator } from 'https://cdn.jsdelivr.net/npm/@huggingface/diffusers@0.0.1-preview.2';
+
+const MODEL = 'prism-ml/bonsai-image-ternary-4B-mlx-2bit';
+const REVISION = '2c24c81b934a658ba5590cf39088ba929985b4a8';
+const PROMPT = 'a single paper boat floating on still black water, soft light from above, minimal';
+const SEED = 0, SIZE = 1024, STEPS = 4, SIDE = SIZE / 16, D = 128;
+// 2026-12-19 に測った筆跡。fast = unsafe-webgpu を有効にした Chrome（subgroup-matrix を使う速い経路）
+const KNOWN = [
+  { sha: 'd42c0d2cea3ae421fcbcbd77e1c8597b1e35ce6da664eb0245741b5e0f40523c', who: 'Apple M1 Max · fast path' },
+  { sha: '8e1d5c1065fa3089980ec5d7fbfd38e43d3678c6902f64779baff41e5825611d', who: 'Apple M1 Max · standard path' },
+  { sha: 'd00de0af21cd788b4e50b92a22bdb76cc3c8b731b1332d20a07410bcf80a6bbb', who: 'NVIDIA RTX 6000 Ada · fast path' },
+  { sha: '6670066aba717ca80e039975f2a9af12fd5c97a6e7a4c385172484513bf8f702', who: 'NVIDIA RTX 6000 Ada · standard path' },
+];
+
+const $ = (id) => document.getElementById(id);
+$('prompt').textContent = PROMPT;
+$('seed').textContent = SEED;
+const status = (s) => { $('status').textContent = s; };
+const ctx = $('c').getContext('2d');
+ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+
+// latent（64×64 マス × 128 次元）を、完成した latent の主成分 3 つで色にする。基底は basis.json（RTX で測った最終ステップから）
+const B = await (await fetch('basis.json')).json();
+function latentCanvas(at) {            // at(i, c): マス i・次元 c の値
+  const cv = new OffscreenCanvas(SIDE, SIDE), im = new ImageData(SIDE, SIDE);
+  for (let i = 0; i < SIDE * SIDE; i++) {
+    for (let k = 0; k < 3; k++) {
+      let s = 0; const v = B.vecs[k];
+      for (let c = 0; c < D; c++) s += (at(i, c) - B.mean[c]) * v[c];
+      im.data[i * 4 + k] = 255 * (s - B.lo[k]) / (B.hi[k] - B.lo[k]);
+    }
+    im.data[i * 4 + 3] = 255;
+  }
+  cv.getContext('2d').putImageData(im, 0, 0);
+  return cv;
+}
+
+// 表示: 前の 1 枚から次の 1 枚へゆっくり重ねる
+let shown = null, fading = null;
+function show(src, ms) {
+  const from = shown; shown = src;
+  const t0 = performance.now();
+  cancelAnimationFrame(fading);
+  const tick = (t) => {
+    const a = Math.min(1, (t - t0) / ms);
+    ctx.globalAlpha = 1; if (from) ctx.drawImage(from, 0, 0, SIZE, SIZE); else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, SIZE, SIZE); }
+    ctx.globalAlpha = a; ctx.drawImage(src, 0, 0, SIZE, SIZE); ctx.globalAlpha = 1;
+    if (a < 1) fading = requestAnimationFrame(tick);
+  };
+  fading = requestAnimationFrame(tick);
+}
+
+// 最初に見えるのは seed のノイズそのもの（パイプラインが使うのと同じ乱数列。[128, 64, 64] のチャンネル順）
+const noise = new Generator().manual_seed(SEED).randn(D * SIDE * SIDE);
+show(latentCanvas((i, c) => noise[c * SIDE * SIDE + i]), 1500);
+
+const hex = async (buf) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map((b) => b.toString(16).padStart(2, '0')).join('');
+
+$('run').onclick = async () => {
+  $('run').disabled = true;
+  try {
+    if (!navigator.gpu) throw new Error('This browser has no WebGPU. Try Chrome or Edge on a desktop.');
+    const { ok, reason } = await DiffusionPipeline.checkAvailability(MODEL, { revision: REVISION });
+    if (!ok) throw new Error(reason);
+    const adapter = await navigator.gpu.requestAdapter();
+    const fast = adapter?.features.has('chromium-experimental-subgroup-matrix');
+    const gpuName = [adapter?.info?.vendor, adapter?.info?.architecture].filter(Boolean).join(' ') || 'unknown GPU';
+    status('Loading the model…');
+    const pipe = await DiffusionPipeline.from_pretrained(MODEL, {
+      revision: REVISION,
+      progress_callback: ({ component, loaded, total, fromCache }) => {
+        if (loaded !== undefined && total) status(`Loading ${component}${fromCache ? ' (cached)' : ''}: ${Math.floor(100 * loaded / total)}%`);
+      },
+    });
+    status('Reading the prompt…');
+    const { images } = await pipe({
+      prompt: PROMPT, height: SIZE, width: SIZE, num_inference_steps: STEPS,
+      generator: new Generator().manual_seed(SEED),
+      callback_on_step_end_tensor_inputs: ['latents'],
+      callback_on_step_end: (_p, step, _t, { latents }) => {
+        const z = new Float32Array(latents);
+        show(latentCanvas((i, c) => z[i * D + c]), 2500);
+        status(step + 1 < STEPS ? `Denoising: step ${step + 1} of ${STEPS} done` : 'Developing the picture…');
+      },
+    });
+    const img = images[0];
+    show(img.toCanvas(), 4000);
+    const sha = await hex(img.data.buffer);
+    await pipe.dispose();
+    $('mine').textContent = sha;
+    const hit = KNOWN.find((k) => k.sha === sha);
+    $('known').replaceChildren(...KNOWN.map((k) => {
+      const li = document.createElement('li');
+      li.className = k === hit ? 'match' : '';
+      li.innerHTML = `<span class="h">${k.sha.slice(0, 12)}…</span><span></span>`;
+      li.lastChild.textContent = k.who + (k === hit ? '  ← same' : '');
+      return li;
+    }));
+    $('verdict').textContent = hit
+      ? `Your ${gpuName} painted it exactly like the ${hit.who}, bit for bit.`
+      : `A fifth hand. Your ${gpuName}${fast ? ' (fast path)' : ''} painted the same picture, but not one of these four fingerprints matches. The difference lives in the edges.`;
+    $('result').style.display = 'block';
+    status('Done. Paint again on the same machine and the fingerprint will not change.');
+  } catch (e) {
+    status(e instanceof Error ? e.message : String(e));
+  } finally {
+    $('run').disabled = false;
+  }
+};
+</script>

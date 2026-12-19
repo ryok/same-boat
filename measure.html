@@ -1,0 +1,111 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>seed-painting measure</title>
+<style>body{font:13px/1.5 ui-monospace,monospace;background:#111;color:#ddd;padding:16px}img,canvas{max-width:256px;margin:2px;image-rendering:auto}</style>
+<!--
+  決定性の計測ページ。固定の prompt・seed で Bonsai Image を動かし、各ステップの latent と最終画像のハッシュを out/ に保存する
+  ?seed=0&size=1024&steps=4&tag=m1max-unsafe&run=1   （tag は機械と flag の組、run は同じ条件での何回目か）
+  out/<tag>-r<run>-s<seed>.json / .bin（各ステップの packed latent を順に並べた float32）/ .png（最終画像）/ -pca.png（途中経過）
+-->
+<pre id="log"></pre>
+<div id="pics"></div>
+<script type="module">
+import { DiffusionPipeline, Generator } from './node_modules/@huggingface/diffusers/diffusers.min.js';
+
+const MODEL = 'prism-ml/bonsai-image-ternary-4B-mlx-2bit';
+const REVISION = '2c24c81b934a658ba5590cf39088ba929985b4a8';   // 2026-12-19 時点の main。重みが変わると「同じ seed」が成り立たないので固定
+const PROMPT = 'a single paper boat floating on still black water, soft light from above, minimal';
+const q = new URLSearchParams(location.search);
+const SEED = +(q.get('seed') ?? 0), SIZE = +(q.get('size') ?? 1024), STEPS = +(q.get('steps') ?? 4);
+const TAG = q.get('tag') ?? 'test', RUN = q.get('run') ?? '1';
+const name = `${TAG}-r${RUN}-s${SEED}`;
+const logEl = document.getElementById('log');
+const t0 = performance.now();
+const log = (...a) => { const s = `[${((performance.now() - t0) / 1000).toFixed(1)}s] ` + a.join(' '); logEl.textContent += s + '\n'; console.log(s); };
+const hex = async (buf) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map((b) => b.toString(16).padStart(2, '0')).join('');
+const put = (file, body) => fetch(`/out/${file}`, { method: 'PUT', body });
+
+// packed latents [(H/16)(W/16), 128] → 128 次元の主成分 3 つで RGB に（基底は最終ステップで作り、全ステップに同じものを使う）
+function pcaBasis(z, n, d) {
+  const mean = new Float64Array(d);
+  for (let i = 0; i < n; i++) for (let j = 0; j < d; j++) mean[j] += z[i * d + j] / n;
+  const C = new Float64Array(d * d);
+  for (let i = 0; i < n; i++) for (let a = 0; a < d; a++) { const va = z[i * d + a] - mean[a]; for (let b = a; b < d; b++) C[a * d + b] += va * (z[i * d + b] - mean[b]); }
+  for (let a = 0; a < d; a++) for (let b = 0; b < a; b++) C[a * d + b] = C[b * d + a];
+  const vecs = [];
+  for (let k = 0; k < 3; k++) {
+    let v = new Float64Array(d).map((_, j) => Math.sin(j * 12.9898 + k * 78.233));
+    for (let it = 0; it < 100; it++) {
+      const w = new Float64Array(d);
+      for (let a = 0; a < d; a++) { let s = 0; for (let b = 0; b < d; b++) s += C[a * d + b] * v[b]; w[a] = s; }
+      for (const u of vecs) { let p = 0; for (let j = 0; j < d; j++) p += w[j] * u[j]; for (let j = 0; j < d; j++) w[j] -= p * u[j]; }
+      const nn = Math.hypot(...w); v = w.map((x) => x / nn);
+    }
+    vecs.push(v);
+  }
+  // 色の幅は最終ステップの射影の 2〜98% で決める
+  const ranges = vecs.map((u) => { const p = []; for (let i = 0; i < n; i++) { let s = 0; for (let j = 0; j < d; j++) s += (z[i * d + j] - mean[j]) * u[j]; p.push(s); } p.sort((x, y) => x - y); return [p[Math.floor(n * 0.02)], p[Math.floor(n * 0.98)]]; });
+  return { mean, vecs, ranges };
+}
+function pcaImage(z, side, d, B) {
+  const c = document.createElement('canvas'); c.width = c.height = side;
+  const ctx = c.getContext('2d'), im = ctx.createImageData(side, side);
+  for (let i = 0; i < side * side; i++) for (let k = 0; k < 3; k++) {
+    let s = 0; for (let j = 0; j < d; j++) s += (z[i * d + j] - B.mean[j]) * B.vecs[k][j];
+    const [lo, hi] = B.ranges[k]; im.data[i * 4 + k] = 255 * (s - lo) / (hi - lo);
+  }
+  for (let i = 0; i < side * side; i++) im.data[i * 4 + 3] = 255;
+  ctx.putImageData(im, 0, 0); return c;
+}
+
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw new Error('WebGPU adapter なし');
+  const info = adapter.info ?? {};
+  const gpu = { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description, isFallback: adapter.isFallbackAdapter ?? info.isFallbackAdapter, features: [...adapter.features].sort() };
+  log('adapter', JSON.stringify(gpu));
+  const avail = await DiffusionPipeline.checkAvailability(MODEL, { revision: REVISION });
+  log('checkAvailability', JSON.stringify(avail));
+  if (!avail.ok) throw new Error(avail.reason);
+  if (q.get('check') === '1') throw new Error('check only');
+  let lastPct = -10;
+  const pipe = await DiffusionPipeline.from_pretrained(MODEL, {
+    revision: REVISION,
+    progress_callback: (e) => { if (e.loaded !== undefined && e.total) { const p = Math.floor(100 * e.loaded / e.total); if (p >= lastPct + 10 || p === 100) { lastPct = p; log('load', e.component, p + '%', e.fromCache ? 'cache' : ''); } } },
+  });
+  const tLoad = performance.now();
+  log('loaded');
+  const lat = [], stepT = [];
+  let tGen0 = performance.now();
+  const { images } = await pipe({
+    prompt: PROMPT, height: SIZE, width: SIZE, num_inference_steps: STEPS,
+    generator: new Generator().manual_seed(SEED),
+    callback_on_step_end_tensor_inputs: ['latents'],
+    callback_on_step_end: (_p, step, _t, kw) => { lat.push(new Float32Array(kw.latents)); stepT.push(performance.now() - tGen0); log('step', step, kw.latents.length); },
+    progress_callback: (stage, step, total) => log('stage', stage, step ?? '', total ?? ''),
+  });
+  const tGen = performance.now() - tGen0;
+  const img = images[0];
+  log('image', img.width, img.height, img.channels, `gen ${(tGen / 1000).toFixed(1)}s`);
+  const res = {
+    name, model: MODEL, revision: REVISION, lib: '0.0.1-preview.2', prompt: PROMPT, seed: SEED, size: SIZE, steps: STEPS,
+    ua: navigator.userAgent, gpu, load_s: (tLoad - t0) / 1000, gen_s: tGen / 1000, step_ms: stepT,
+    latent_sha: await Promise.all(lat.map((l) => hex(l.buffer))), image_sha: await hex(img.data.buffer),
+  };
+  log('latent_sha', res.latent_sha.map((s) => s.slice(0, 12)).join(' '));
+  log('image_sha', res.image_sha.slice(0, 12));
+  await put(`${name}.json`, JSON.stringify(res, null, 1));
+  const all = new Float32Array(lat.reduce((s, l) => s + l.length, 0)); let o = 0; for (const l of lat) { all.set(l, o); o += l.length; }
+  await put(`${name}.bin`, all.buffer);
+  await put(`${name}.png`, await img.toBlob());
+  // 途中経過（PCA）を横に並べた 1 枚
+  const side = SIZE / 16, d = lat[0].length / (side * side);
+  const B = pcaBasis(lat[lat.length - 1], side * side, d);
+  const strip = document.createElement('canvas'); strip.width = side * lat.length; strip.height = side;
+  lat.forEach((l, i) => strip.getContext('2d').drawImage(pcaImage(l, side, d, B), i * side, 0));
+  document.getElementById('pics').append(strip, img.toCanvas());
+  await put(`${name}-pca.png`, await new Promise((r) => strip.toBlob(r)));
+  log('DONE', name);
+  await pipe.dispose();
+} catch (e) { log('ERROR', e?.stack ?? e); }
+</script>
